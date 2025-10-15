@@ -1,0 +1,1178 @@
+openapi: 3.0.1
+info:
+  title: ATM Device Registry API — Core (Dynamic) + Deterministic
+  version: "1.0.1"
+  description: |
+    Единая спецификация, включающая два режима работы с данными и разделённая по путям:
+      • **Core (недетерминированное ядро)** — `/api/v1/core/*`: гибкие запросы к актуальной схеме.
+      • **Deterministic (строгие контракты)** — `/api/v1/det/*`: стабильные профили и версионные контракты.
+
+    Разделение по путям упрощает маршрутизацию, контроль доступа, квоты и делает поведение режима явным.
+servers:
+  - url: https://api.bank.local
+security:
+  - bearerAuth: []
+tags:
+  - name: meta
+    description: Служебные (документация и метаданные)
+  - name: core
+    description: Динамическое ядро API (гибкие запросы) — /api/v1/core/*
+  - name: deterministic
+    description: Детерминированные эндпоинты (версии схем, профили) — /api/v1/det/*
+  - name: guides
+    description: Примеры и пресеты запросов
+paths:
+  # ---------- META ----------
+  /api/v1/openapi:
+    get:
+      tags: [meta]
+      summary: Машиночитаемая спецификация OpenAPI (JSON)
+      responses:
+        "200":
+          description: OpenAPI 3.0.1 JSON
+          headers:
+            X-OpenAPI-Version:
+              schema: { type: string }
+              description: Версия спецификации
+            ETag:
+              schema: { type: string }
+              description: Контрольная сумма (версия) спецификации
+          content:
+            application/json:
+              schema:
+                type: object
+                additionalProperties: true
+  /api/v1/openapi.yaml:
+    get:
+      tags: [meta]
+      summary: Спецификация OpenAPI (YAML)
+      responses:
+        "200":
+          description: OpenAPI 3.0.1 YAML
+          headers:
+            X-OpenAPI-Version:
+              schema: { type: string }
+            ETag:
+              schema: { type: string }
+          content:
+            application/yaml:
+              schema:
+                type: string
+  /api/v1/docs:
+    get:
+      tags: [meta]
+      summary: Интерактивная документация (Swagger UI / Redoc)
+      responses:
+        "200":
+          description: HTML документация
+          content:
+            text/html:
+              schema: { type: string }
+
+  # ---------- CORE (недетерминированное ядро) ----------
+  /api/v1/core/meta:
+    get:
+      tags: [core]
+      summary: Метаданные API
+      description: Дает информацию о версиях, ролях и ограничениях сервиса.
+      responses:
+        "200":
+          description: Метаданные сервиса
+          headers:
+            X-Request-Id:
+              schema: { type: string }
+              description: Идентификатор запроса (для трассировки)
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/MetaResponse"
+  /api/v1/core/schema:
+    get:
+      tags: [core]
+      summary: Схема данных (JSON)
+      description: |
+        Возвращает актуальную схему данных: описание сущностей, их полей, допустимых операторов и связей.
+        Используется для самораскрытия API: клиенты узнают, какие поля доступны для **where/select/expand** и какие **dotted-path** допустимы.
+      responses:
+        "200":
+          description: Схема данных (JSON)
+          headers:
+            X-Request-Id:
+              schema: { type: string }
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/SchemaDocument"
+  /api/v1/core/schema.yaml:
+    get:
+      tags: [core]
+      summary: Схема данных (YAML)
+      responses:
+        "200":
+          description: Схема данных (YAML)
+          headers:
+            X-Request-Id:
+              schema: { type: string }
+          content:
+            application/yaml:
+              schema:
+                type: string
+  /api/v1/core/data/search:
+    post:
+      tags: [core]
+      summary: Гибкий поиск (динамическое ядро)
+      description: |
+        Гибкий поиск по актуальным данным. Поддерживает **where/select/expand**, **dotted-path**, пагинацию (page/page_size или cursor).
+        • **where** — условия с операторами: eq, ne, in, nin, gt, ge, lt, le, between, contains, prefix, exists, is_null.  
+        • **select** — список полей (допускается dotted-path).  
+        • **expand** — вложения по именам связей из `/core/schema` (поддерживает рекурсию с лимитами).  
+        • **child_limits** — лимиты количества элементов для связей one-to-many.
+        • **X-Deterministic: soft/strict** — мягкая/строгая проверка по текущей схеме (в core строгий режим не фиксирует версию).
+      parameters:
+        - $ref: "#/components/parameters/X-Request-Id"
+        - $ref: "#/components/parameters/X-Deterministic"
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: "#/components/schemas/SearchRequest"
+      responses:
+        "200":
+          description: Результат выборки
+          headers:
+            X-Request-Id:
+              schema: { type: string }
+            X-Query-Cost:
+              schema: { type: number }
+              description: Относительная стоимость запроса
+            X-Effective-Schema-Version:
+              schema: { type: string }
+              description: Версия схемы, по которой сформирован ответ
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/SearchResponse"
+        "400": { $ref: "#/components/responses/BadRequest" }
+        "401": { $ref: "#/components/responses/Unauthorized" }
+        "422": { $ref: "#/components/responses/Unprocessable" }
+        "429": { $ref: "#/components/responses/TooManyRequests" }
+        "504": { $ref: "#/components/responses/Timeout" }
+  /api/v1/core/data/aggregate:
+    post:
+      tags: [core]
+      summary: Аналитика и агрегированные показатели (динамическое ядро)
+      description: |
+        Выполняет агрегирование: **terms**, **histogram** (time/number), **percentiles**.
+        Можно указывать несколько агрегаций в одном запросе. Фильтр **where** — как в поиске.
+      parameters:
+        - $ref: "#/components/parameters/X-Request-Id"
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: "#/components/schemas/AggregateRequest"
+      responses:
+        "200":
+          description: Результаты агрегации
+          headers:
+            X-Request-Id:
+              schema: { type: string }
+            X-Query-Cost:
+              schema: { type: number }
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/AggregateResponse"
+        "400": { $ref: "#/components/responses/BadRequest" }
+        "401": { $ref: "#/components/responses/Unauthorized" }
+        "422": { $ref: "#/components/responses/Unprocessable" }
+        "429": { $ref: "#/components/responses/TooManyRequests" }
+        "504": { $ref: "#/components/responses/Timeout" }
+
+  # ---------- DETERMINISTIC (строгие контракты/профили) ----------
+  /api/v1/det/data/validate:
+    post:
+      tags: [deterministic]
+      summary: Dry-run (валидация запроса против версии схемы)
+      description: |
+        Проверяет тело запроса на соответствие контракту версии из **X-Schema-Version** (или диапазону **X-Schema-Range**).
+        При несоответствии — **SCHEMA.MISMATCH (412)**. В строгом режиме требуется `X-Deterministic: strict`.
+      parameters:
+        - $ref: "#/components/parameters/X-Request-Id"
+        - $ref: "#/components/parameters/X-Schema-Version"
+        - $ref: "#/components/parameters/X-Schema-Range"
+        - $ref: "#/components/parameters/X-Deterministic"
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: "#/components/schemas/SearchRequest"
+      responses:
+        "200":
+          description: Запрос корректен (валидация успешна)
+          headers:
+            X-Request-Id:
+              schema: { type: string }
+            X-Effective-Schema-Version:
+              schema: { type: string }
+              description: Версия схемы, использованная для проверки
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  valid: { type: boolean }
+                  message: { type: string, example: "Valid request" }
+                required: [valid]
+                example:
+                  valid: true
+                  message: "The query is valid for schema version 1.0.0"
+        "400": { $ref: "#/components/responses/BadRequest" }
+        "401": { $ref: "#/components/responses/Unauthorized" }
+        "412": { $ref: "#/components/responses/SchemaMismatch" }
+        "422": { $ref: "#/components/responses/Unprocessable" }
+  /api/v1/det/contracts/{version}/schema.json:
+    get:
+      tags: [deterministic]
+      summary: Фиксированный контракт схемы (JSON)
+      description: Предоставляет неизменяемый контракт данных (схема) для указанной версии `version` в формате JSON.
+      parameters:
+        - name: version
+          in: path
+          required: true
+          schema: { type: string }
+          description: Версия контракта (например, "1.0.0")
+      responses:
+        "200":
+          description: Схема версии {version} (JSON)
+          headers:
+            X-Request-Id:
+              schema: { type: string }
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/SchemaDocument"
+        "401": { $ref: "#/components/responses/Unauthorized" }
+        "404": { $ref: "#/components/responses/NotFound" }
+  /api/v1/det/contracts/{version}/schema.yaml:
+    get:
+      tags: [deterministic]
+      summary: Фиксированный контракт схемы (YAML)
+      parameters:
+        - name: version
+          in: path
+          required: true
+          schema: { type: string }
+      responses:
+        "200":
+          description: Схема версии {version} (YAML)
+          headers:
+            X-Request-Id:
+              schema: { type: string }
+          content:
+            application/yaml:
+              schema: { type: string }
+        "401": { $ref: "#/components/responses/Unauthorized" }
+        "404": { $ref: "#/components/responses/NotFound" }
+  /api/v1/det/profiles:
+    get:
+      tags: [deterministic]
+      summary: Список доступных профилей
+      description: Возвращает перечень стабильных профилей API (предопределённых запросов).
+      parameters:
+        - $ref: "#/components/parameters/X-Request-Id"
+      responses:
+        "200":
+          description: Массив имён профилей
+          headers:
+            X-Request-Id:
+              schema: { type: string }
+          content:
+            application/json:
+              schema:
+                type: array
+                items: { type: string }
+              example: ["all_devices_brief", "new_devices_last_month"]
+        "401": { $ref: "#/components/responses/Unauthorized" }
+  /api/v1/det/profiles/{name}:
+    get:
+      tags: [deterministic]
+      summary: Детали профиля
+      description: Предоставляет описание конкретного профиля (фиксированный запрос).
+      parameters:
+        - name: name
+          in: path
+          required: true
+          schema: { type: string }
+          description: Имя профиля
+        - $ref: "#/components/parameters/X-Request-Id"
+      responses:
+        "200":
+          description: Описание профиля
+          headers:
+            X-Request-Id:
+              schema: { type: string }
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  name: { type: string }
+                  version: { type: string }
+                  description: { type: string }
+                  request: 
+                    $ref: "#/components/schemas/SearchRequest"
+                required: [name, version, request]
+                example:
+                  name: "new_devices_last_month"
+                  version: "1.0.0"
+                  description: "Новые устройства, зарегистрированные за последний месяц"
+                  request:
+                    primary_entity: "general_registration_info"
+                    where:
+                      registration_date:
+                        ge: "2025-09-15"
+                    select: ["device_uid", "registration_date"]
+                    expand:
+                      fin_institut:
+                        select: ["name"]
+        "401": { $ref: "#/components/responses/Unauthorized" }
+        "404": { $ref: "#/components/responses/NotFound" }
+  /api/v1/det/profiles/{name}/search:
+    post:
+      tags: [deterministic]
+      summary: Выполнение поиска по профилю
+      description: Выполняет заранее определённый запрос по имени профиля. Тело запроса не требуется — используются сохранённые **where/select/expand** данного профиля.
+      parameters:
+        - name: name
+          in: path
+          required: true
+          schema: { type: string }
+          description: Имя профиля (предварительно настроенный запрос)
+        - $ref: "#/components/parameters/X-Request-Id"
+      responses:
+        "200":
+          description: Результат поиска по профилю
+          headers:
+            X-Request-Id:
+              schema: { type: string }
+            X-Query-Cost:
+              schema: { type: number }
+            X-Data-Stale-Since:
+              schema: { type: string, format: date-time }
+              description: Данные потенциально устарели с указанного времени
+            X-Effective-Schema-Version:
+              schema: { type: string }
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/SearchResponse"
+        "401": { $ref: "#/components/responses/Unauthorized" }
+        "404": { $ref: "#/components/responses/NotFound" }
+        "504": { $ref: "#/components/responses/Timeout" }
+  /api/v1/det/data/{entity}/{id}:
+    get:
+      tags: [deterministic]
+      summary: Детализация сущности по ID
+      description: |
+        Возвращает полную информацию по записи заданной сущности по её идентификатору.
+        **{entity}** — имя сущности (см. список `entities` в `/api/v1/core/meta`), **{id}** — значение первичного ключа.
+      parameters:
+        - name: entity
+          in: path
+          required: true
+          schema: { type: string }
+          description: Имя сущности (например, general_registration_info)
+        - name: id
+          in: path
+          required: true
+          schema: { type: string }
+          description: Значение идентификатора записи (первичный ключ)
+        - $ref: "#/components/parameters/X-Request-Id"
+      responses:
+        "200":
+          description: Объект сущности {entity}
+          headers:
+            X-Request-Id:
+              schema: { type: string }
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/DetailResponse"
+        "400": { $ref: "#/components/responses/BadRequest" }
+        "401": { $ref: "#/components/responses/Unauthorized" }
+        "404": { $ref: "#/components/responses/NotFound" }
+
+  # ---------- GUIDES ----------
+  /api/v1/examples:
+    get:
+      tags: [guides]
+      summary: Примеры запросов и ответов
+      description: Предоставляет набор типовых запросов (пресетов) с описанием намерений и примером результатов.
+      responses:
+        "200":
+          description: Примеры запросов
+          headers:
+            X-Request-Id:
+              schema: { type: string }
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ExamplesResponse"
+              examples:
+                searchMinimal:
+                  summary: Минимальный поиск по одному полю
+                  value:
+                    items:
+                      - id: "ex-search-1"
+                        title: "Устройства по ОСБ"
+                        intent: "Найти устройства по короткому номеру ОСБ (филиала)"
+                        request:
+                          method: "POST"
+                          path: "/api/v1/core/data/search"
+                          body:
+                            primary_entity: "general_registration_info"
+                            where:
+                              osb_short_number:
+                                eq: "8644"
+                            select: ["device_uid"]
+                            page_size: 50
+                        response_example:
+                          items:
+                            - device_uid: "021208"
+                            - device_uid: "021350"
+                          next_cursor: null
+                searchWithExpand:
+                  summary: Поиск с вложением связанных данных
+                  value:
+                    items:
+                      - id: "ex-search-2"
+                        title: "Регистрации устройств с названием подразделения и адресом"
+                        intent: "Получить список устройств с указанием фин. института (ОСБ) и адреса установки"
+                        request:
+                          method: "POST"
+                          path: "/api/v1/core/data/search"
+                          body:
+                            primary_entity: "general_registration_info"
+                            where:
+                              fin_institut.address.city_name:
+                                eq: "Киров"
+                              fin_institut.address.street_name:
+                                contains: "Советская"
+                            select: ["device_uid", "registration_date", "fin_institut.name"]
+                            expand:
+                              fin_institut:
+                                select: ["name", "rb_tb_brch", "region"]
+                                expand:
+                                  address:
+                                    select: ["city_name", "street_name", "house_number", "postal_code"]
+                            sort:
+                              - field: "device_uid"
+                                order: "asc"
+                            page_size: 100
+                        response_example:
+                          items:
+                            - device_uid: "021208"
+                              registration_date: "2025-10-03"
+                              fin_institut:
+                                name: "Алтайское ОСБ"
+                            - device_uid: "021209"
+                              registration_date: "2025-10-04"
+                              fin_institut:
+                                name: "Алтайское ОСБ"
+                          next_cursor: "eyJpZCI6ICIwMjEyMDkifQ=="
+                aggregateExamples:
+                  summary: Примеры агрегирующих запросов
+                  value:
+                    items:
+                      - id: "ex-agg-1"
+                        title: "Количество устройств по ОСБ"
+                        intent: "Получить топ-5 филиалов по количеству устройств"
+                        request:
+                          method: "POST"
+                          path: "/api/v1/core/data/aggregate"
+                          body:
+                            primary_entity: "general_registration_info"
+                            aggregations:
+                              - name: "by_osb"
+                                type: "terms"
+                                field: "osb_short_number"
+                                size: 5
+                        response_example:
+                          aggregations:
+                            by_osb:
+                              buckets:
+                                - key: "8644"
+                                  count: 150
+                                - key: "8635"
+                                  count: 120
+                                - key: "8650"
+                                  count: 95
+                      - id: "ex-agg-2"
+                        title: "Распределение по дате регистрации"
+                        intent: "Посмотреть, сколько устройств регистрировалось по месяцам"
+                        request:
+                          method: "POST"
+                          path: "/api/v1/core/data/aggregate"
+                          body:
+                            primary_entity: "general_registration_info"
+                            where:
+                              registration_date:
+                                ge: "2025-01-01"
+                            aggregations:
+                              - name: "by_month"
+                                type: "histogram"
+                                field: "registration_date"
+                                interval: "month"
+                        response_example:
+                          aggregations:
+                            by_month:
+                              buckets:
+                                - key: "2025-01-01"
+                                  count: 20
+                                - key: "2025-02-01"
+                                  count: 18
+                                - key: "2025-03-01"
+                                  count: 22
+                      - id: "ex-agg-3"
+                        title: "Перцентили по стоимости"
+                        intent: "Оценить распределение стоимости активов"
+                        request:
+                          method: "POST"
+                          path: "/api/v1/core/data/aggregate"
+                          body:
+                            primary_entity: "business_accounting_info"
+                            aggregations:
+                              - name: "price_percentiles"
+                                type: "percentiles"
+                                field: "asset_spec_price"
+                                percents: [50, 90, 100]
+                        response_example:
+                          aggregations:
+                            price_percentiles:
+                              values:
+                                "50": 350000.00
+                                "90": 500000.00
+                                "100": 1000000.00
+                      - id: "ex-validate-1"
+                        title: "Проверка корректного запроса"
+                        intent: "Убедиться, что запрос совместим с версией 1.0.0"
+                        request:
+                          method: "POST"
+                          path: "/api/v1/det/data/validate"
+                          headers:
+                            X-Schema-Version: "1.0.0"
+                            X-Deterministic: "strict"
+                          body:
+                            primary_entity: "general_registration_info"
+                            where:
+                              device_uid:
+                                eq: "021208"
+                        response_example:
+                          valid: true
+                          message: "The query is valid for schema version 1.0.0"
+                      - id: "ex-validate-2"
+                        title: "Проверка несоответствующего запроса"
+                        intent: "Отладить запрос, содержащий ошибку"
+                        request:
+                          method: "POST"
+                          path: "/api/v1/det/data/validate"
+                          headers:
+                            X-Schema-Version: "1.0.0"
+                            X-Deterministic: "strict"
+                          body:
+                            primary_entity: "general_registration_info"
+                            where:
+                              unknown_field:
+                                eq: "foo"
+                        response_example:
+                          traceId: "123e4567-e89b-12d3-a456-426614174000"
+                          code: "SCHEMA.MISMATCH"
+                          message: "Поле 'unknown_field' отсутствует в версии схемы 1.0.0"
+                          hint: "Проверьте /api/v1/core/schema или версию схемы"
+                      - id: "ex-profile-1"
+                        title: "Использование профиля"
+                        intent: "Получить список новых устройств (используется стабильный профиль)"
+                        request:
+                          method: "POST"
+                          path: "/api/v1/det/profiles/new_devices_last_month/search"
+                        response_example:
+                          items:
+                            - device_uid: "021300"
+                              registration_date: "2025-09-20"
+                            - device_uid: "021301"
+                              registration_date: "2025-09-21"
+                          next_cursor: null
+                      - id: "ex-detail-1"
+                        title: "Детализация устройства"
+                        intent: "Получить все данные по конкретному устройству"
+                        request:
+                          method: "GET"
+                          path: "/api/v1/det/data/general_registration_info/021208"
+                        response_example:
+                          device_uid: "021208"
+                          registration_date: "2025-10-03"
+                          fin_institut_uid: "abbcdeb1-c271-40ba-8c67-1beb800aa77e"
+                          prev_fin_institut_uid: null
+                          osb_short_number: "8644"
+                          updated_at: "2025-10-03T10:03:05.469669Z"
+
+components:
+  securitySchemes:
+    bearerAuth:
+      type: http
+      scheme: bearer
+      bearerFormat: JWT
+      description: "OAuth2 access token в формате JWT, содержащий роль пользователя (`api_user` или `api_admin`)."
+  parameters:
+    X-Request-Id:
+      name: X-Request-Id
+      in: header
+      schema: { type: string }
+      required: false
+      description: Идентификатор запроса (для трассировки); если передан, будет скопирован в ответе.
+    X-Deterministic:
+      name: X-Deterministic
+      in: header
+      schema: { type: string, enum: [soft, strict] }
+      required: false
+      description: |
+        Режим детерминированности:
+          • `soft` – мягкая проверка/обратная совместимость;
+          • `strict` – строгое соблюдение контракта (рекомендуется для /det/*).
+    X-Schema-Version:
+      name: X-Schema-Version
+      in: header
+      schema: { type: string }
+      required: true
+      description: Целевая версия схемы для валидации запроса (например, "1.0.0").
+    X-Schema-Range:
+      name: X-Schema-Range
+      in: header
+      schema: { type: string }
+      required: false
+      description: Диапазон версий схемы (семантический) для выбора ближайшей подходящей версии (например, "1.x").
+  responses:
+    BadRequest:
+      description: Некорректный запрос (ошибка формата или параметров)
+      content:
+        application/json:
+          schema: { $ref: "#/components/schemas/ErrorResponse" }
+          examples:
+            invalidField:
+              summary: Неизвестное поле запроса
+              value:
+                traceId: "f2a1b3c4-5d6e-7f89-0a1b-2c3d4e5f6789"
+                code: "BAD_REQUEST.FIELD_UNKNOWN"
+                message: "Поле 'foo' не найдено в сущности 'general_registration_info'"
+                hint: "Используйте /api/v1/core/schema для списка доступных полей"
+            invalidOperator:
+              summary: Недопустимый оператор для типа
+              value:
+                traceId: "1a2b3c4d-5e6f-7a8b-9c0d-1e2f3a4b5c6d"
+                code: "BAD_REQUEST.OPERATOR_NOT_ALLOWED"
+                message: "Оператор 'contains' не поддерживается для поля 'registration_date' (тип date)"
+                hint: "Проверьте список операторов для данного типа поля"
+    Unprocessable:
+      description: Запрос синтаксически верен, но не может быть выполнен из-за ограничений
+      content:
+        application/json:
+          schema: { $ref: "#/components/schemas/ErrorResponse" }
+          examples:
+            tooManyJoins:
+              summary: Превышено количество соединений (expand)
+              value:
+                traceId: "aa11bb22-cc33-dd44-ee55-ff6677889900"
+                code: "UNPROCESSABLE.MAX_JOINS_EXCEEDED"
+                message: "Превышено ограничение max_joins=4"
+                hint: "Уменьшите количество связей в запросе (expand) или обратитесь к администратору"
+            expandDepth:
+              summary: Слишком большая глубина вложенности
+              value:
+                traceId: "12345678-90ab-cdef-1234-567890abcdef"
+                code: "UNPROCESSABLE.MAX_EXPAND_DEPTH_EXCEEDED"
+                message: "Превышено ограничение max_expand_depth=2"
+                hint: "Уменьшите глубину параметра expand"
+            tooCostly:
+              summary: Слишком тяжёлый запрос
+              value:
+                traceId: "deadbeef-dead-beef-dead-beefdeadbeef"
+                code: "UNPROCESSABLE.MAX_COST_EXCEEDED"
+                message: "Превышено ограничение сложности запроса (max_cost)"
+                hint: "Упростите запрос (уменьшите объединения/фильтры) или согласуйте лимиты"
+            tooManyBuckets:
+              summary: Слишком много результатов агрегации
+              value:
+                traceId: "abcdef12-3456-7890-abcd-ef1234567890"
+                code: "UNPROCESSABLE.MAX_BUCKETS_EXCEEDED"
+                message: "Превышено ограничение max_buckets"
+                hint: "Уменьшите размер выборки или число агрегаций"
+    TooManyRequests:
+      description: Превышен лимит запросов (рейтклимитинг)
+      content:
+        application/json:
+          schema: { $ref: "#/components/schemas/ErrorResponse" }
+          examples:
+            rateLimit:
+              summary: Слишком много запросов в секунду
+              value:
+                traceId: "0a1b2c3d-4e5f-6789-0abc-def123456789"
+                code: "RATE_LIMIT.EXCEEDED"
+                message: "Превышена допустимая частота запросов"
+                hint: "Замедлите частоту запросов или запросите повышение квоты"
+    Timeout:
+      description: Истек таймаут обработки запроса
+      content:
+        application/json:
+          schema: { $ref: "#/components/schemas/ErrorResponse" }
+          examples:
+            timeout:
+              summary: Таймаут выполнения
+              value:
+                traceId: "fedcba98-7654-3210-fedc-ba9876543210"
+                code: "TIMEOUT.QUERY_ABORTED"
+                message: "Превышен максимальный интервал выполнения (timeout_ms)"
+                hint: "Оптимизируйте запрос или увеличьте timeout_ms"
+    Unauthorized:
+      description: Требуется авторизация
+      content:
+        application/json:
+          schema: { $ref: "#/components/schemas/ErrorResponse" }
+          examples:
+            noToken:
+              summary: Токен не предоставлен
+              value:
+                traceId: "11112222-3333-4444-5555-666677778888"
+                code: "AUTH.UNAUTHORIZED"
+                message: "Не указан токен доступа (Authorization: Bearer)"
+                hint: "Получите валидный токен и повторите запрос"
+    NotFound:
+      description: Не найдено
+      content:
+        application/json:
+          schema: { $ref: "#/components/schemas/ErrorResponse" }
+          examples:
+            entityNotFound:
+              summary: Неподдерживаемая сущность
+              value:
+                traceId: "99998888-7777-6666-5555-444433332222"
+                code: "NOT_FOUND.ENTITY"
+                message: "Сущность 'foo' не поддерживается сервисом"
+                hint: "Список доступных сущностей смотрите в /api/v1/core/meta"
+            recordNotFound:
+              summary: Запись не найдена
+              value:
+                traceId: "aaaabbbb-cccc-dddd-eeee-ffff00001111"
+                code: "NOT_FOUND.RECORD"
+                message: "Запись с id='ATM-9999' отсутствует в general_registration_info"
+                hint: "Проверьте корректность идентификатора или актуальность данных"
+    SchemaMismatch:
+      description: Запрос не соответствует контракту схемы
+      content:
+        application/json:
+          schema: { $ref: "#/components/schemas/ErrorResponse" }
+          examples:
+            schemaMismatch:
+              summary: Несоответствие версии схемы
+              value:
+                traceId: "123e4567-e89b-12d3-a456-426614174001"
+                code: "SCHEMA.MISMATCH"
+                message: "Структура запроса не поддерживается схемой версии 1.0.0"
+                hint: "Проверьте используемые поля/типы данных или обновите версию схемы"
+  schemas:
+    MetaResponse:
+      type: object
+      properties:
+        api_version:
+          type: string
+          example: "1.0.1"
+          description: Версия API/контракта
+        entities:
+          type: array
+          items: { type: string }
+          description: Список доступных сущностей, по которым можно выполнять запросы
+        max_limit:
+          type: integer
+          example: 500
+          description: Максимальный допустимый размер выборки за один запрос (page_size)
+        max_lookback_days:
+          type: integer
+          example: 365
+          description: Максимальная "глубина" исторических данных (сколько дней назад можно фильтровать по датам)
+        roles:
+          type: array
+          items: { type: string }
+          example: ["api_user", "api_admin"]
+          description: Роли, поддерживаемые в токене
+        spec_urls:
+          type: object
+          properties:
+            json: { type: string, example: "/api/v1/openapi" }
+            yaml: { type: string, example: "/api/v1/openapi.yaml" }
+            schema_json: { type: string, example: "/api/v1/core/schema" }
+            schema_yaml: { type: string, example: "/api/v1/core/schema.yaml" }
+            docs: { type: string, example: "/api/v1/docs" }
+          description: Ссылки на документацию и спецификации
+      required: [api_version, entities, roles, spec_urls]
+    SchemaDocument:
+      type: object
+      description: >
+        Описание схемы данных: каждый ключ верхнего уровня — имя сущности; значение содержит описание полей и связей.
+        Поле **operators** (в компоненте WhereOps) описывает возможные операторы фильтрации (eq, ne, gt, lt, etc.).
+      additionalProperties:
+        type: object
+        properties:
+          description: { type: string }
+          fields:
+            type: object
+            additionalProperties:
+              type: object
+              properties:
+                type: { type: string, description: "Тип данных: string, number, boolean, date, datetime" }
+                operators:
+                  type: array
+                  items: { type: string }
+          relations:
+            type: object
+            description: "Описание связей (для where/select/expand по dotted-path)"
+            additionalProperties:
+              type: object
+              properties:
+                type: { type: string, enum: [one_to_one, one_to_many, many_to_one] }
+                target: { type: string, description: "Имя связанной сущности" }
+                fk: { type: string, description: "Имя внешнего ключа в данной сущности (если есть)" }
+                target_pk: { type: string, description: "Имя первичного ключа связанной сущности" }
+                expandable: { type: boolean, description: "Можно ли использовать expand для этой связи" }
+                paths:
+                  type: array
+                  items: { type: string }
+                  description: "Разрешённые цепочки через эту связь (допустимые подотношения)"
+      example:
+        general_registration_info:
+          description: "Общая регистрационная информация"
+          fields:
+            device_uid: { type: "string", operators: ["eq", "ne", "in", "nin"] }
+            updated_at: { type: "datetime", operators: ["eq", "ne", "gt", "ge", "lt", "le", "between"] }
+            registration_date: { type: "date", operators: ["eq", "ne", "gt", "ge", "lt", "le", "between"] }
+            fin_institut_uid: { type: "string", operators: ["eq", "ne", "in", "nin", "is_null"] }
+            prev_fin_institut_uid: { type: "string", operators: ["eq", "ne", "in", "nin", "is_null"] }
+            osb_short_number: { type: "string", operators: ["eq", "ne", "in", "nin", "contains", "prefix"] }
+          relations:
+            fin_institut:
+              type: "many_to_one"
+              target: "fin_institute"
+              fk: "fin_institut_uid"
+              target_pk: "id"
+              expandable: true
+              paths: ["address"]
+            prev_fin_institut:
+              type: "many_to_one"
+              target: "fin_institute"
+              fk: "prev_fin_institut_uid"
+              target_pk: "id"
+              expandable: true
+              paths: ["address"]
+        fin_institute:
+          description: "Финансовый институт (подразделение банка)"
+          fields:
+            id: { type: "string", operators: ["eq", "ne", "in", "nin"] }
+            updated_at: { type: "datetime", operators: ["eq", "ne", "gt", "ge", "lt", "le", "between"] }
+            parus_uid: { type: "string", operators: ["eq", "ne"] }
+            name: { type: "string", operators: ["eq", "ne", "in", "nin", "contains", "prefix"] }
+            rb_tb_brch: { type: "string", operators: ["eq", "ne"] }
+            region: { type: "string", operators: ["eq", "ne"] }
+            time_zone_offset: { type: "number", operators: ["eq", "ne", "gt", "lt"] }
+            phone_number: { type: "string", operators: ["eq", "contains"] }
+            lat: { type: "number", operators: ["eq", "ne", "gt", "ge", "lt", "le", "between"] }
+            lon: { type: "number", operators: ["eq", "ne", "gt", "ge", "lt", "le", "between"] }
+            fin_institut_work_mode: { type: "string", operators: ["eq", "ne"] }
+            fin_institut_address: { type: "string", operators: ["eq", "ne", "in", "nin", "is_null"] }
+            fin_institut_access_interval_bank: { type: "string", operators: ["eq", "ne", "is_null"] }
+          relations:
+            address:
+              type: "one_to_one"
+              target: "location_address"
+              fk: "fin_institut_address"
+              target_pk: "id"
+              expandable: true
+              paths: []
+            access_interval_bank:
+              type: "one_to_one"
+              target: "location_access_interval"
+              fk: "fin_institut_access_interval_bank"
+              target_pk: "access_interval_id"
+              expandable: false
+              paths: []
+        location_address:
+          description: "Адрес установки устройства"
+          fields:
+            id: { type: "string", operators: ["eq", "ne", "in", "nin"] }
+            postal_code: { type: "string", operators: ["eq", "ne", "prefix"] }
+            country: { type: "string", operators: ["eq", "ne"] }
+            region_name: { type: "string", operators: ["eq", "ne", "contains"] }
+            city_district_name: { type: "string", operators: ["eq", "contains"] }
+            street_name: { type: "string", operators: ["eq", "contains", "prefix"] }
+            house_number: { type: "string", operators: ["eq", "contains"] }
+            addr_full_name: { type: "string", operators: ["contains"] }
+          relations: {}
+    ExamplesResponse:
+      type: object
+      properties:
+        items:
+          type: array
+          items:
+            type: object
+            properties:
+              id: { type: string }
+              title: { type: string }
+              intent: { type: string }
+              request:
+                type: object
+                properties:
+                  method: { type: string }
+                  path: { type: string }
+                  headers: { type: object, additionalProperties: { type: string } }
+                  body: { type: object, additionalProperties: true }
+              response_example:
+                type: object
+                additionalProperties: true
+      required: [items]
+    WhereOps:
+      type: object
+      description: Набор возможных операторов фильтрации для одного поля
+      properties:
+        eq:
+          oneOf:
+            - { type: string }
+            - { type: number }
+            - { type: boolean }
+            - { type: string, format: date }
+            - { type: string, format: date-time }
+          description: "равно"
+        ne:
+          oneOf:
+            - { type: string }
+            - { type: number }
+            - { type: boolean }
+          description: "не равно"
+        gt:
+          oneOf:
+            - { type: number }
+            - { type: string, format: date }
+            - { type: string, format: date-time }
+          description: "больше (>)"
+        ge:
+          oneOf:
+            - { type: number }
+            - { type: string, format: date }
+            - { type: string, format: date-time }
+          description: "больше или равно (>=)"
+        lt:
+          oneOf:
+            - { type: number }
+            - { type: string, format: date }
+            - { type: string, format: date-time }
+          description: "меньше (<)"
+        le:
+          oneOf:
+            - { type: number }
+            - { type: string, format: date }
+            - { type: string, format: date-time }
+          description: "меньше или равно (<=)"
+        between:
+          type: array
+          minItems: 2
+          maxItems: 2
+          items:
+            oneOf:
+              - { type: number }
+              - { type: string, format: date }
+              - { type: string, format: date-time }
+          description: "между (диапазон, 2 значения)"
+        in:
+          type: array
+          items: { type: string }
+          description: "в списке значений"
+        nin:
+          type: array
+          items: { type: string }
+          description: "не в списке значений"
+        contains:
+          type: string
+          description: "содержит подстроку"
+        prefix:
+          type: string
+          description: "начинается с подстроки"
+        exists:
+          type: boolean
+          description: "проверка наличия поля (true/false)"
+        is_null:
+          type: boolean
+          description: "проверка на NULL (true/false)"
+    ExpandSpec:
+      type: object
+      description: Рекурсивное описание вложенных расширений (expand)
+      additionalProperties:
+        type: object
+        properties:
+          select:
+            type: array
+            items: { type: string }
+          expand:
+            $ref: "#/components/schemas/ExpandSpec"
+    SearchRequest:
+      type: object
+      properties:
+        primary_entity:
+          type: string
+          description: "Основная сущность для запроса (по ней пагинация и сортировка)."
+        where:
+          type: object
+          description: "Условия фильтрации (field -> operators). Допускается dotted-path."
+          additionalProperties:
+            $ref: "#/components/schemas/WhereOps"
+        select:
+          type: array
+          items: { type: string, description: "Имя поля (в т.ч. dotted-path)" }
+        expand:
+          $ref: "#/components/schemas/ExpandSpec"
+        sort:
+          type: array
+          items:
+            type: object
+            properties:
+              field: { type: string, description: "Поле основной сущности для стабильной сортировки" }
+              order: { type: string, enum: [asc, desc] }
+        page:
+          type: integer
+          minimum: 1
+          default: 1
+          description: Номер страницы (для постраничной пагинации)
+        page_size:
+          type: integer
+          minimum: 1
+          default: 100
+          description: Количество элементов на страницу (не более max_limit)
+        cursor:
+          type: string
+          nullable: true
+          description: Курсор для продолжения выборки (при курсорной пагинации)
+        child_limits:
+          type: object
+          description: Лимиты на количество вложенных элементов для связей one-to-many (ключ — dotted-path)
+          additionalProperties: { type: integer }
+        timeout_ms:
+          type: integer
+          default: 2000
+          description: Максимальная длительность обработки запроса (мс)
+        max_expand_depth:
+          type: integer
+          default: 2
+          description: Максимально допустимая глубина вложенного expand
+        max_joins:
+          type: integer
+          default: 4
+          description: Максимально допустимое число соединяемых сущностей (relations)
+      required: [primary_entity]
+    SearchResponse:
+      type: object
+      properties:
+        items:
+          type: array
+          items:
+            type: object
+            additionalProperties: true
+        page: { type: integer, description: Номер текущей страницы (если постраничная пагинация) }
+        page_size: { type: integer }
+        total: { type: integer, nullable: true, description: "Общее число результатов (может отсутствовать при курсорной пагинации)" }
+        next_cursor: { type: string, nullable: true, description: "Курсор для следующей страницы (если имеется)" }
+      required: [items, page_size]
+    AggregationSpec:
+      type: object
+      required: [type, field]
+      properties:
+        name: { type: string, description: "Имя агрегата (для идентификации результата)" }
+        type: { type: string, enum: [terms, histogram, percentiles] }
+        field: { type: string, description: "Поле (можно использовать dotted-path)" }
+        size: { type: integer, description: "Максимальное число значений (для terms)" }
+        interval:
+          oneOf:
+            - { type: string, enum: [minute, hour, day, week, month, year], description: "Размер временного интервала (для временного поля)" }
+            - { type: number, description: "Шаг для числовой гистограммы" }
+        percents:
+          type: array
+          items: { type: number }
+          description: "Список процентилей (для percentiles)"
+    AggregateRequest:
+      type: object
+      required: [primary_entity, aggregations]
+      properties:
+        primary_entity: { type: string }
+        where:
+          type: object
+          additionalProperties:
+            $ref: "#/components/schemas/WhereOps"
+        aggregations:
+          type: array
+          items:
+            $ref: "#/components/schemas/AggregationSpec"
+        timeout_ms:
+          type: integer
+          default: 3000
+    AggregateResponse:
+      type: object
+      properties:
+        aggregations:
+          type: object
+          additionalProperties:
+            oneOf:
+              - $ref: "#/components/schemas/TermsAggregationResult"
+              - $ref: "#/components/schemas/HistogramAggregationResult"
+              - $ref: "#/components/schemas/PercentilesAggregationResult"
+    TermsAggregationResult:
+      type: object
+      properties:
+        buckets:
+          type: array
+          items:
+            type: object
+            properties:
+              key: { type: string }
+              count: { type: integer }
+    HistogramAggregationResult:
+      type: object
+      properties:
+        buckets:
+          type: array
+          items:
+            type: object
+            properties:
+              key:
+                oneOf:
+                  - { type: string, format: date }
+                  - { type: string, format: date-time }
+                  - { type: number }
+              count: { type: integer }
+    PercentilesAggregationResult:
+      type: object
+      properties:
+        values:
+          type: object
+          additionalProperties: { type: number }
+    ErrorResponse:
+      type: object
+      properties:
+        traceId: { type: string, description: "Идентификатор трассировки запроса (для поддержки)" }
+        code: 
+          type: string
+          description: "Код ошибки (формат AREA.CODE, например `BAD_REQUEST.FIELD_UNKNOWN`)"
+        message: { type: string, description: "Описание ошибки для клиента" }
+        hint: { type: string, description: "Подсказка, как исправить проблему" }
+      required: [traceId, code, message]
+    DetailResponse:
+      type: object
+      description: Объект с данными конкретной записи (динамически формируется по схеме)
+      additionalProperties: true
